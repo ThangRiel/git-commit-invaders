@@ -47,7 +47,7 @@
           </a>
         </div>
         <p id="controls-hint" class="text-xs font-medium text-slate-300">
-          Move: A / D, Arrows, Drag · Weapons: 1-4 · Pause: P · Mute: M
+          Move: A / D, Arrows, Drag · Weapons: 1-4 · Controls: { · Pause: P · Mute: M
         </p>
         <p id="upgrade-status" class="hidden text-xs font-mono font-medium text-amber-300 tabular-nums"></p>
       </div>
@@ -67,8 +67,33 @@
           Commits
           <strong id="hud-remaining" class="ml-1.5 text-emerald-400 font-semibold">0</strong>
         </span>
+        <span class="text-slate-600" aria-hidden="true">·</span>
+        <span>
+          Combo
+          <strong id="hud-combo" class="ml-1.5 text-slate-400 font-semibold">x1</strong>
+        </span>
       </div>
     </header>
+
+    <!-- Top-Center Boss Health Bar (visible only during Boss encounter) -->
+    <div
+      id="boss-hud"
+      class="fixed top-20 lg:top-4 left-1/2 z-10 hidden -translate-x-1/2 pointer-events-none w-[min(390px,86vw)]"
+      aria-live="polite"
+    >
+      <div class="flex items-baseline justify-between text-xs font-mono mb-1.5">
+        <span id="boss-name" class="font-display text-sm font-bold tracking-wide text-rose-400">
+          Monolith Merge Boss
+        </span>
+        <span id="boss-hp-text" class="text-slate-200 tabular-nums font-semibold">180 / 180</span>
+      </div>
+      <div class="h-2.5 w-full rounded-full bg-slate-900/95 border border-rose-500/35 overflow-hidden">
+        <div
+          id="boss-hp-fill"
+          class="h-full w-full bg-gradient-to-r from-rose-500 via-orange-400 to-amber-300 transition-[width] duration-100"
+        ></div>
+      </div>
+    </div>
 
     <!-- Center Game State Scrim (Paused / Game Over / Victory / Context Lost) -->
     <div
@@ -121,18 +146,8 @@
       </div>
     </div>
 
-    <!-- Unified Collapsible Bottom Control Dock -->
-    <div id="dock-wrapper" class="dock-wrapper fixed bottom-5 left-1/2 z-10 -translate-x-1/2 flex flex-col items-center">
-      <button
-        id="dock-toggle-btn"
-        type="button"
-        class="mb-1.5 px-3 py-1 rounded-t-lg border border-b-0 border-slate-800 bg-[#0b101d]/95 text-xs font-medium text-slate-400 hover:text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
-        aria-expanded="true"
-        aria-controls="control-dock"
-      >
-        Hide Controls (H)
-      </button>
-
+    <!-- Bottom Control Dock (Hidden by default; toggle with '{' key) -->
+    <div id="dock-wrapper" class="dock-wrapper fixed bottom-5 left-1/2 z-10 hidden -translate-x-1/2 flex-col items-center">
       <nav
         id="control-dock"
         aria-label="Game controls"
@@ -228,6 +243,14 @@
             class="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
           >
             Restart
+          </button>
+          <button
+            id="dock-close-btn"
+            type="button"
+            class="px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+            aria-label="Hide controls"
+          >
+            Close ({)
           </button>
         </div>
       </nav>

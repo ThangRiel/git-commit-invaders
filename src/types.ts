@@ -4,7 +4,9 @@ export interface ContributionEntry {
   color: string;
 }
 
-export type DiveState = 'none' | 'down' | 'up';
+export type DiveState = 'none' | 'telegraph' | 'down' | 'up';
+
+export type BossState = 'none' | 'entering' | 'active' | 'defeated';
 
 export type CameraPreset = 'arcade' | 'top' | 'dynamic';
 
@@ -31,6 +33,7 @@ export interface EnemyState {
   date: string;
   isDiving: boolean;
   diveState: DiveState;
+  diveTimer: number;
   diveSpeed: number;
   hitFlash: number;
   spinAngle: number;
@@ -43,6 +46,13 @@ export interface GameHudState {
   remainingCommits: number;
   totalCommits: number;
   activeDivers: number;
+  comboCount: number;
+  comboMultiplier: number;
+  bossActive: boolean;
+  bossName: string;
+  bossHp: number;
+  bossMaxHp: number;
+  bossPhase: 1 | 2;
   autoFire: boolean;
   muted: boolean;
   cameraPreset: CameraPreset;

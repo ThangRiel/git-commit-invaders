@@ -5,7 +5,13 @@ const mountEl = document.getElementById('webgl-mount');
 const scoreEl = document.getElementById('hud-score');
 const bestEl = document.getElementById('hud-best');
 const remainingEl = document.getElementById('hud-remaining');
+const comboEl = document.getElementById('hud-combo');
 const upgradeStatusEl = document.getElementById('upgrade-status');
+
+const bossHudEl = document.getElementById('boss-hud');
+const bossNameEl = document.getElementById('boss-name');
+const bossHpTextEl = document.getElementById('boss-hp-text');
+const bossHpFillEl = document.getElementById('boss-hp-fill');
 
 const stateOverlay = document.getElementById('state-overlay');
 const overlayTitle = document.getElementById('overlay-title');
@@ -17,7 +23,7 @@ const overlaySecondaryBtn = document.getElementById('overlay-secondary-btn');
 const overlayKeyHint = document.getElementById('overlay-keyhint');
 
 const dockWrapper = document.getElementById('dock-wrapper');
-const dockToggleBtn = document.getElementById('dock-toggle-btn');
+const dockCloseBtn = document.getElementById('dock-close-btn');
 const autoFireBtn = document.getElementById('autofire-btn');
 const muteBtn = document.getElementById('mute-btn');
 const pauseBtn = document.getElementById('pause-btn') as HTMLButtonElement | null;
@@ -25,7 +31,7 @@ const restartBtn = document.getElementById('restart-btn');
 const camButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.cam-btn'));
 const weaponButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.weapon-btn'));
 
-let dockCollapsed = false;
+let dockVisible = false;
 let currentPhase: GameHudState['phase'] = 'loading';
 
 const WEAPON_ACTIVE_STYLES: Record<FireMode, string> = {
@@ -35,12 +41,11 @@ const WEAPON_ACTIVE_STYLES: Record<FireMode, string> = {
   rail: 'bg-fuchsia-500/20 text-fuchsia-300',
 };
 
-function setDockCollapsed(collapsed: boolean): void {
-  dockCollapsed = collapsed;
-  if (!dockWrapper || !dockToggleBtn) return;
-  dockWrapper.classList.toggle('is-collapsed', collapsed);
-  dockToggleBtn.setAttribute('aria-expanded', String(!collapsed));
-  dockToggleBtn.textContent = collapsed ? 'Show Controls (H)' : 'Hide Controls (H)';
+function setDockVisible(visible: boolean): void {
+  dockVisible = visible;
+  if (!dockWrapper) return;
+  dockWrapper.classList.toggle('hidden', !visible);
+  dockWrapper.classList.toggle('flex', visible);
 }
 
 function updateHud(state: GameHudState): void {
@@ -49,7 +54,40 @@ function updateHud(state: GameHudState): void {
   if (scoreEl) scoreEl.textContent = state.score.toLocaleString();
   if (bestEl) bestEl.textContent = state.bestScore.toLocaleString();
   if (remainingEl) {
-    remainingEl.textContent = `${state.remainingCommits}/${state.totalCommits}`;
+    remainingEl.textContent = state.bossActive
+      ? 'BOSS'
+      : `${state.remainingCommits}/${state.totalCommits}`;
+    remainingEl.className = state.bossActive
+      ? 'ml-1.5 text-rose-400 font-bold'
+      : 'ml-1.5 text-emerald-400 font-semibold';
+  }
+
+  if (comboEl) {
+    comboEl.textContent =
+      state.comboCount > 1 ? `x${state.comboMultiplier} (${state.comboCount})` : `x${state.comboMultiplier}`;
+    comboEl.className =
+      state.comboMultiplier >= 3
+        ? 'ml-1.5 text-amber-300 font-bold'
+        : state.comboMultiplier >= 2
+          ? 'ml-1.5 text-sky-300 font-bold'
+          : 'ml-1.5 text-slate-400 font-semibold';
+  }
+
+  if (bossHudEl && bossNameEl && bossHpTextEl && bossHpFillEl) {
+    if (state.bossActive) {
+      bossHudEl.classList.remove('hidden');
+      bossNameEl.textContent =
+        state.bossPhase === 2 ? `${state.bossName} · Enraged` : state.bossName;
+      bossNameEl.className =
+        state.bossPhase === 2
+          ? 'font-display text-sm font-bold tracking-wide text-rose-300'
+          : 'font-display text-sm font-bold tracking-wide text-rose-400';
+      bossHpTextEl.textContent = `${state.bossHp} / ${state.bossMaxHp}`;
+      const pct = state.bossMaxHp > 0 ? Math.max(0, (state.bossHp / state.bossMaxHp) * 100) : 0;
+      bossHpFillEl.style.width = `${pct.toFixed(1)}%`;
+    } else {
+      bossHudEl.classList.add('hidden');
+    }
   }
 
   if (upgradeStatusEl) {
@@ -74,9 +112,10 @@ function updateHud(state: GameHudState): void {
   weaponButtons.forEach((btn) => {
     const mode = btn.dataset.weapon as FireMode | undefined;
     const active = mode === state.fireMode;
-    btn.className = active && mode
-      ? `weapon-btn px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${WEAPON_ACTIVE_STYLES[mode]}`
-      : 'weapon-btn px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap text-slate-400 hover:text-slate-100';
+    btn.className =
+      active && mode
+        ? `weapon-btn px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${WEAPON_ACTIVE_STYLES[mode]}`
+        : 'weapon-btn px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap text-slate-400 hover:text-slate-100';
   });
 
   if (autoFireBtn) {
@@ -106,7 +145,16 @@ function updateHud(state: GameHudState): void {
       : 'cam-btn px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap text-slate-400 hover:text-slate-100';
   });
 
-  if (stateOverlay && overlayTitle && overlaySubtitle && overlayScore && overlayBest && overlayPrimaryBtn && overlaySecondaryBtn && overlayKeyHint) {
+  if (
+    stateOverlay &&
+    overlayTitle &&
+    overlaySubtitle &&
+    overlayScore &&
+    overlayBest &&
+    overlayPrimaryBtn &&
+    overlaySecondaryBtn &&
+    overlayKeyHint
+  ) {
     if (state.phase === 'gameover' || state.phase === 'victory' || state.phase === 'paused') {
       stateOverlay.classList.remove('hidden');
       stateOverlay.classList.add('flex');
@@ -116,14 +164,16 @@ function updateHud(state: GameHudState): void {
       if (state.phase === 'gameover') {
         overlayTitle.textContent = 'Game Over';
         overlayTitle.className = 'font-display text-3xl font-bold text-rose-400';
-        overlaySubtitle.textContent = 'A diving commit breached your starfighter.';
+        overlaySubtitle.textContent = state.bossActive
+          ? 'The Monolith Boss overwhelmed your starfighter.'
+          : 'A diving commit breached your starfighter.';
         overlayPrimaryBtn.textContent = 'Play Again';
         overlaySecondaryBtn.classList.add('hidden');
         overlayKeyHint.textContent = 'Press Enter to restart';
       } else if (state.phase === 'victory') {
-        overlayTitle.textContent = 'Contribution Wall Cleared';
+        overlayTitle.textContent = 'Monolith Boss Defeated';
         overlayTitle.className = 'font-display text-3xl font-bold text-emerald-400';
-        overlaySubtitle.textContent = 'Every commit invader across the year has been cleared.';
+        overlaySubtitle.textContent = 'Every commit invader and the Monolith Boss have been cleared.';
         overlayPrimaryBtn.textContent = 'Play Again';
         overlaySecondaryBtn.classList.add('hidden');
         overlayKeyHint.textContent = 'Press Enter to restart';
@@ -143,7 +193,14 @@ function updateHud(state: GameHudState): void {
 }
 
 function handleContextLost(lost: boolean): void {
-  if (!stateOverlay || !overlayTitle || !overlaySubtitle || !overlayPrimaryBtn || !overlaySecondaryBtn || !overlayKeyHint) {
+  if (
+    !stateOverlay ||
+    !overlayTitle ||
+    !overlaySubtitle ||
+    !overlayPrimaryBtn ||
+    !overlaySecondaryBtn ||
+    !overlayKeyHint
+  ) {
     return;
   }
   if (lost) {
@@ -164,7 +221,9 @@ function handleContextLost(lost: boolean): void {
 if (mountEl) {
   const engine = new GameEngine(mountEl, updateHud, handleContextLost);
 
-  dockToggleBtn?.addEventListener('click', () => setDockCollapsed(!dockCollapsed));
+  setDockVisible(false);
+
+  dockCloseBtn?.addEventListener('click', () => setDockVisible(false));
   autoFireBtn?.addEventListener('click', () => engine.toggleAutoFire());
   muteBtn?.addEventListener('click', () => engine.toggleMute());
   pauseBtn?.addEventListener('click', () => engine.togglePause());
@@ -194,8 +253,8 @@ if (mountEl) {
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'h' || e.key === 'H') {
-      setDockCollapsed(!dockCollapsed);
+    if (e.key === '{' || e.code === 'BracketLeft') {
+      setDockVisible(!dockVisible);
     }
   });
 

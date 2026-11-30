@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import fallbackContributions from '../../contributions.json';
 import { ArcadeAudio } from '../audio';
+import { createBossShip, BossShipRig } from '../models/bossShip';
 import { createPlayerShip, PlayerShipRig } from '../models/playerShip';
 import {
   createBlockCircuitTexture,
@@ -11,6 +12,7 @@ import {
   createStarSpriteTexture,
 } from '../textures';
 import {
+  BossState,
   CameraPreset,
   ContributionEntry,
   EnemyState,
@@ -24,12 +26,17 @@ const ARENA_HALF_WIDTH = 24.5;
 const PLAYER_Z = 10.5;
 const PLAYER_SPEED = 26.5;
 const SHOT_COOLDOWN_MS = 300;
-const DIVE_INTERVAL_MS = 1500;
+const DIVE_INTERVAL_MS = 1650;
+const DIVE_TELEGRAPH_SEC = 0.55;
 const BULLET_SPEED = 40;
 const DIVE_SPEED_BASE = 9.0;
 const MAX_BULLETS = 128;
+const MAX_ENEMY_BULLETS = 96;
 const MAX_PICKUPS = 16;
 const MAX_PARTICLES = 320;
+const MAX_SHOCKWAVES = 48;
+const MAX_TRAILS = 240;
+const MAX_TELEGRAPHS = 8;
 const BEST_SCORE_STORAGE_KEY = 'git_commit_invaders_best_score';
 
 const GIT_COLORS_HEX = [0x161b22, 0x0e4429, 0x006d32, 0x26a641, 0x39d353];
@@ -121,6 +128,46 @@ interface Particle {
   b: number;
 }
 
+interface EnemyBullet {
+  x: number;
+  y: number;
+  z: number;
+  prevX: number;
+  prevZ: number;
+  vx: number;
+  vz: number;
+  radius: number;
+  colorHex: number;
+  trailAccum: number;
+}
+
+interface Shockwave {
+  x: number;
+  y: number;
+  z: number;
+  startRadius: number;
+  endRadius: number;
+  life: number;
+  maxLife: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface TrailStreak {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  width: number;
+  length: number;
+  life: number;
+  maxLife: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
 function segmentIntersectsAABB(
   x0: number,
   z0: number,
@@ -207,12 +254,18 @@ export class GameEngine {
   private envMap: THREE.Texture | null = null;
 
   private playerRig: PlayerShipRig;
+  private bossRig: BossShipRig;
   private starField: THREE.Points;
   private enemyBodyMesh: THREE.InstancedMesh | null = null;
   private enemyCoreMesh: THREE.InstancedMesh | null = null;
   private bulletMesh: THREE.InstancedMesh;
+  private enemyBulletMesh: THREE.InstancedMesh;
   private pickupMesh: THREE.InstancedMesh;
   private particleMesh: THREE.InstancedMesh;
+  private shockwaveMesh: THREE.InstancedMesh;
+  private trailMesh: THREE.InstancedMesh;
+  private telegraphBeamMesh: THREE.InstancedMesh;
+  private telegraphTargetMesh: THREE.InstancedMesh;
 
   private disposableGeometries: THREE.BufferGeometry[] = [];
   private disposableMaterials: THREE.Material[] = [];
@@ -232,11 +285,20 @@ export class GameEngine {
   private bullets: Bullet[] = [];
   private activeBulletCount = 0;
 
+  private enemyBullets: EnemyBullet[] = [];
+  private activeEnemyBulletCount = 0;
+
   private pickups: Pickup[] = [];
   private activePickupCount = 0;
 
   private particles: Particle[] = [];
   private activeParticleCount = 0;
+
+  private shockwaves: Shockwave[] = [];
+  private activeShockwaveCount = 0;
+
+  private trails: TrailStreak[] = [];
+  private activeTrailCount = 0;
 
   private keys: Record<string, boolean> = {};
 
@@ -247,8 +309,31 @@ export class GameEngine {
   private remainingCommits = 0;
   private lastClearedDate: string | null = null;
 
+  // Combo state
+  private comboCount = 0;
+  private comboTimer = 0;
+
+  // Boss state
+  private bossState: BossState = 'none';
+  private bossHp = 0;
+  private bossMaxHp = 180;
+  private bossPhase: 1 | 2 = 1;
+  private bossX = 0;
+  private bossZ = -28;
+  private bossHitFlash = 0;
+  private bossFireTimer = 0;
+  private bossPatternIndex = 0;
+  private bossBurstLeft = 0;
+  private bossBurstTimer = 0;
+  private bossBurstAimX = 0;
+  private bossNextMilestone = 0.75;
+  private bossSupplyTimer = 0;
+  private bossDefeatTimer = 0;
+  private bossExplosionStep = 0;
+
   private playerX = 0;
   private playerVx = 0;
+  private wingTrailAccum = 0;
   private targetDragX: number | null = null;
   private isDragging = false;
   private autoFire = true;
@@ -341,10 +426,15 @@ export class GameEngine {
     this.buildArenaDeck(deckTex, maxAniso);
     this.starField = this.buildStarField(starTex);
 
-    // Composite Player Starfighter
+    // Composite Player Starfighter & Boss Dreadnought
     this.playerRig = createPlayerShip(this.isSoftwareGl, contactShadowTex);
     this.playerRig.group.position.set(0, 0, PLAYER_Z);
     this.scene.add(this.playerRig.group);
+
+    this.bossRig = createBossShip(contactShadowTex);
+    this.bossRig.group.position.set(0, 0, -28);
+    this.bossRig.group.visible = false;
+    this.scene.add(this.bossRig.group);
 
     // Pooled Bullet InstancedMesh with dynamic .count
     const bulletGeo = new THREE.CapsuleGeometry(0.13, 0.82, 4, 6);
@@ -382,6 +472,36 @@ export class GameEngine {
         hitSet: new Set<number>(),
       });
       this.bulletMesh.setColorAt(i, _color.setHex(0xff7b29));
+    }
+
+    // Pooled Boss Enemy Bullets InstancedMesh
+    const enemyBulletGeo = new THREE.CapsuleGeometry(0.2, 0.72, 4, 6);
+    enemyBulletGeo.rotateX(Math.PI / 2);
+    const enemyBulletMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      toneMapped: false,
+    });
+    this.disposableGeometries.push(enemyBulletGeo);
+    this.disposableMaterials.push(enemyBulletMat);
+    this.enemyBulletMesh = new THREE.InstancedMesh(enemyBulletGeo, enemyBulletMat, MAX_ENEMY_BULLETS);
+    this.enemyBulletMesh.frustumCulled = false;
+    this.enemyBulletMesh.count = 0;
+    this.scene.add(this.enemyBulletMesh);
+
+    for (let i = 0; i < MAX_ENEMY_BULLETS; i++) {
+      this.enemyBullets.push({
+        x: 0,
+        y: 0.78,
+        z: 0,
+        prevX: 0,
+        prevZ: 0,
+        vx: 0,
+        vz: 18,
+        radius: 0.34,
+        colorHex: 0xff3b5c,
+        trailAccum: 0,
+      });
+      this.enemyBulletMesh.setColorAt(i, _color.setHex(0xff3b5c));
     }
 
     // Pooled Upgrade Pickup InstancedMesh with dynamic .count
@@ -444,6 +564,117 @@ export class GameEngine {
         b: 1,
       });
       this.particleMesh.setColorAt(i, _color.setRGB(1, 1, 1));
+    }
+
+    // Pooled 3D Shockwave Rings InstancedMesh (additive single-pass glow)
+    const shockwaveGeo = new THREE.RingGeometry(0.76, 1.0, 28);
+    shockwaveGeo.rotateX(-Math.PI / 2);
+    const shockwaveMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    this.disposableGeometries.push(shockwaveGeo);
+    this.disposableMaterials.push(shockwaveMat);
+    this.shockwaveMesh = new THREE.InstancedMesh(shockwaveGeo, shockwaveMat, MAX_SHOCKWAVES);
+    this.shockwaveMesh.frustumCulled = false;
+    this.shockwaveMesh.count = 0;
+    this.scene.add(this.shockwaveMesh);
+
+    for (let i = 0; i < MAX_SHOCKWAVES; i++) {
+      this.shockwaves.push({
+        x: 0,
+        y: 0.12,
+        z: 0,
+        startRadius: 0.4,
+        endRadius: 2.5,
+        life: 0,
+        maxLife: 0.4,
+        r: 1,
+        g: 1,
+        b: 1,
+      });
+      this.shockwaveMesh.setColorAt(i, _color.setRGB(1, 1, 1));
+    }
+
+    // Pooled Luminous Motion Trails InstancedMesh (vệt sáng)
+    const trailGeo = new THREE.BoxGeometry(0.16, 0.06, 1.0);
+    const trailMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.disposableGeometries.push(trailGeo);
+    this.disposableMaterials.push(trailMat);
+    this.trailMesh = new THREE.InstancedMesh(trailGeo, trailMat, MAX_TRAILS);
+    this.trailMesh.frustumCulled = false;
+    this.trailMesh.count = 0;
+    this.scene.add(this.trailMesh);
+
+    for (let i = 0; i < MAX_TRAILS; i++) {
+      this.trails.push({
+        x: 0,
+        y: 0.65,
+        z: 0,
+        yaw: 0,
+        width: 1,
+        length: 1,
+        life: 0,
+        maxLife: 0.2,
+        r: 1,
+        g: 1,
+        b: 1,
+      });
+      this.trailMesh.setColorAt(i, _color.setRGB(1, 1, 1));
+    }
+
+    // Pooled Red Dive Telegraph Laser Beams + Deck Target Reticles
+    const beamGeo = new THREE.PlaneGeometry(0.2, 1.0);
+    beamGeo.rotateX(-Math.PI / 2);
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    this.disposableGeometries.push(beamGeo);
+    this.disposableMaterials.push(beamMat);
+    this.telegraphBeamMesh = new THREE.InstancedMesh(beamGeo, beamMat, MAX_TELEGRAPHS);
+    this.telegraphBeamMesh.frustumCulled = false;
+    this.telegraphBeamMesh.count = 0;
+    this.scene.add(this.telegraphBeamMesh);
+
+    const targetGeo = new THREE.RingGeometry(0.55, 0.88, 22);
+    targetGeo.rotateX(-Math.PI / 2);
+    const targetMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    this.disposableGeometries.push(targetGeo);
+    this.disposableMaterials.push(targetMat);
+    this.telegraphTargetMesh = new THREE.InstancedMesh(targetGeo, targetMat, MAX_TELEGRAPHS);
+    this.telegraphTargetMesh.frustumCulled = false;
+    this.telegraphTargetMesh.count = 0;
+    this.scene.add(this.telegraphTargetMesh);
+
+    for (let i = 0; i < MAX_TELEGRAPHS; i++) {
+      this.telegraphBeamMesh.setColorAt(i, _color.setHex(0xff2a4b));
+      this.telegraphTargetMesh.setColorAt(i, _color.setHex(0xff2a4b));
     }
 
     if (!this.isSoftwareGl) {
@@ -672,6 +903,7 @@ export class GameEngine {
         date: item.date,
         isDiving: false,
         diveState: 'none',
+        diveTimer: 0,
         diveSpeed: DIVE_SPEED_BASE + Math.random() * 1.8,
         hitFlash: 0,
         spinAngle: 0,
@@ -679,18 +911,49 @@ export class GameEngine {
     });
 
     this.activeBulletCount = 0;
+    this.activeEnemyBulletCount = 0;
     this.activePickupCount = 0;
     this.activeParticleCount = 0;
+    this.activeShockwaveCount = 0;
+    this.activeTrailCount = 0;
+
     this.bulletMesh.count = 0;
+    this.enemyBulletMesh.count = 0;
     this.pickupMesh.count = 0;
     this.particleMesh.count = 0;
+    this.shockwaveMesh.count = 0;
+    this.trailMesh.count = 0;
+    this.telegraphBeamMesh.count = 0;
+    this.telegraphTargetMesh.count = 0;
 
     this.score = 0;
     this.totalCommits = this.enemies.length;
     this.remainingCommits = this.enemies.length;
     this.lastClearedDate = null;
+
+    this.comboCount = 0;
+    this.comboTimer = 0;
+
+    this.bossState = 'none';
+    this.bossHp = 0;
+    this.bossMaxHp = 180;
+    this.bossPhase = 1;
+    this.bossX = 0;
+    this.bossZ = -28;
+    this.bossHitFlash = 0;
+    this.bossFireTimer = 0;
+    this.bossPatternIndex = 0;
+    this.bossBurstLeft = 0;
+    this.bossBurstTimer = 0;
+    this.bossNextMilestone = 0.75;
+    this.bossSupplyTimer = 0;
+    this.bossDefeatTimer = 0;
+    this.bossExplosionStep = 0;
+    this.bossRig.group.visible = false;
+
     this.playerX = 0;
     this.playerVx = 0;
+    this.wingTrailAccum = 0;
     this.targetDragX = null;
     this.muzzleFlash = 0;
     this.cameraShake = 0;
@@ -742,6 +1005,28 @@ export class GameEngine {
     this.emitHud();
   }
 
+  private getComboMultiplier(): number {
+    return 1 + Math.min(3, Math.floor(this.comboCount / 6));
+  }
+
+  private incrementCombo(): void {
+    this.comboCount += 1;
+    this.comboTimer = 3.5;
+  }
+
+  private addScore(basePoints: number): void {
+    const doubleBonus = this.doubleScoreLeft > 0 ? 2 : 1;
+    this.score += basePoints * this.getComboMultiplier() * doubleBonus;
+    if (this.score > this.bestScore) {
+      this.bestScore = this.score;
+      try {
+        localStorage.setItem(BEST_SCORE_STORAGE_KEY, String(this.bestScore));
+      } catch {
+        // Ignore storage quota issues
+      }
+    }
+  }
+
   private emitHud(): void {
     let activeDivers = 0;
     for (let i = 0; i < this.enemies.length; i++) {
@@ -757,6 +1042,13 @@ export class GameEngine {
       remainingCommits: this.remainingCommits,
       totalCommits: this.totalCommits,
       activeDivers,
+      comboCount: this.comboCount,
+      comboMultiplier: this.getComboMultiplier(),
+      bossActive: this.bossState === 'entering' || this.bossState === 'active',
+      bossName: 'Monolith Merge Boss',
+      bossHp: Math.max(0, this.bossHp),
+      bossMaxHp: this.bossMaxHp,
+      bossPhase: this.bossPhase,
       autoFire: this.autoFire,
       muted: this.audio.isMuted(),
       cameraPreset: this.cameraPreset,
@@ -966,7 +1258,206 @@ export class GameEngine {
 
     this.upgradeBannerTimer = 4.5;
     this.audio.playPowerUp();
+    this.spawnShockwave(this.playerX, 0.16, PLAYER_Z, 0.5, 3.2, UPGRADE_COLORS[kind], 0.36);
     this.spawnParticles(this.playerX, 0.9, PLAYER_Z, 16, UPGRADE_COLORS[kind], 1.1, 1.0);
+    this.emitHud();
+  }
+
+  private spawnShockwave(
+    x: number,
+    y: number,
+    z: number,
+    startRadius: number,
+    endRadius: number,
+    hexColor: number,
+    maxLife = 0.38
+  ): void {
+    if (this.activeShockwaveCount >= MAX_SHOCKWAVES) return;
+    _color.setHex(hexColor);
+    const sw = this.shockwaves[this.activeShockwaveCount];
+    this.activeShockwaveCount++;
+    sw.x = x;
+    sw.y = y;
+    sw.z = z;
+    sw.startRadius = startRadius;
+    sw.endRadius = endRadius;
+    sw.life = maxLife;
+    sw.maxLife = maxLife;
+    sw.r = _color.r;
+    sw.g = _color.g;
+    sw.b = _color.b;
+  }
+
+  private removeShockwaveAt(index: number): void {
+    const lastIdx = this.activeShockwaveCount - 1;
+    if (index !== lastIdx) {
+      const tmp = this.shockwaves[index];
+      this.shockwaves[index] = this.shockwaves[lastIdx];
+      this.shockwaves[lastIdx] = tmp;
+    }
+    this.activeShockwaveCount = lastIdx;
+  }
+
+  private spawnTrail(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    width: number,
+    length: number,
+    hexColor: number,
+    maxLife = 0.18
+  ): void {
+    if (this.activeTrailCount >= MAX_TRAILS) return;
+    _color.setHex(hexColor);
+    const tr = this.trails[this.activeTrailCount];
+    this.activeTrailCount++;
+    tr.x = x;
+    tr.y = y;
+    tr.z = z;
+    tr.yaw = yaw;
+    tr.width = width;
+    tr.length = length;
+    tr.life = maxLife;
+    tr.maxLife = maxLife;
+    tr.r = _color.r;
+    tr.g = _color.g;
+    tr.b = _color.b;
+  }
+
+  private removeTrailAt(index: number): void {
+    const lastIdx = this.activeTrailCount - 1;
+    if (index !== lastIdx) {
+      const tmp = this.trails[index];
+      this.trails[index] = this.trails[lastIdx];
+      this.trails[lastIdx] = tmp;
+    }
+    this.activeTrailCount = lastIdx;
+  }
+
+  private allocEnemyBullet(
+    x: number,
+    z: number,
+    vx: number,
+    vz: number,
+    colorHex: number,
+    radius = 0.34
+  ): void {
+    if (this.activeEnemyBulletCount >= MAX_ENEMY_BULLETS) return;
+    const eb = this.enemyBullets[this.activeEnemyBulletCount];
+    this.activeEnemyBulletCount++;
+    eb.x = x;
+    eb.y = 0.78;
+    eb.z = z;
+    eb.prevX = x;
+    eb.prevZ = z;
+    eb.vx = vx;
+    eb.vz = vz;
+    eb.radius = radius;
+    eb.colorHex = colorHex;
+    eb.trailAccum = 0;
+  }
+
+  private removeEnemyBulletAt(index: number): void {
+    const lastIdx = this.activeEnemyBulletCount - 1;
+    if (index !== lastIdx) {
+      const tmp = this.enemyBullets[index];
+      this.enemyBullets[index] = this.enemyBullets[lastIdx];
+      this.enemyBullets[lastIdx] = tmp;
+    }
+    this.activeEnemyBulletCount = lastIdx;
+  }
+
+  private spawnGuaranteedPickup(x: number, z: number): void {
+    if (this.activePickupCount >= MAX_PICKUPS) return;
+    const kinds: UpgradeKind[] = ['shield', 'rapid', 'multishot', 'double_score', 'weapon'];
+    const kind = kinds[Math.floor(Math.random() * kinds.length)];
+    const pk = this.pickups[this.activePickupCount];
+    this.activePickupCount++;
+    pk.kind = kind;
+    pk.x = THREE.MathUtils.clamp(x, -ARENA_HALF_WIDTH + 1.5, ARENA_HALF_WIDTH - 1.5);
+    pk.y = 0.9;
+    pk.z = z;
+    pk.vz = 6.2;
+    pk.spin = Math.random() * Math.PI * 2;
+    pk.colorHex = UPGRADE_COLORS[kind];
+  }
+
+  private startBossFight(): void {
+    this.bossState = 'entering';
+    this.bossMaxHp = 180;
+    this.bossHp = 180;
+    this.bossPhase = 1;
+    this.bossX = 0;
+    this.bossZ = -28;
+    this.bossHitFlash = 0;
+    this.bossFireTimer = 0.75;
+    this.bossPatternIndex = 0;
+    this.bossBurstLeft = 0;
+    this.bossBurstTimer = 0;
+    this.bossNextMilestone = 0.75;
+    this.bossSupplyTimer = 7.5;
+    this.bossDefeatTimer = 0;
+    this.bossExplosionStep = 0;
+
+    this.bossRig.group.position.set(this.bossX, 0, this.bossZ);
+    this.bossRig.group.visible = true;
+    this.cameraShake = 0.5;
+    this.lastUpgradeLabel = 'WARNING: Monolith Merge Boss Approaching';
+    this.upgradeBannerTimer = 4.0;
+    this.audio.playBossEntrance();
+    this.emitHud();
+  }
+
+  private fireBossAimedShot(originX: number, originZ: number, speed: number, colorHex: number): void {
+    const dx = this.playerX - originX;
+    const dz = PLAYER_Z - originZ;
+    const dist = Math.hypot(dx, dz) || 1;
+    this.allocEnemyBullet(originX, originZ, (dx / dist) * speed, (dz / dist) * speed, colorHex);
+  }
+
+  private damageBoss(damage: number, hitX: number, hitZ: number): void {
+    if (this.bossState !== 'active') return;
+    this.bossHp = Math.max(0, this.bossHp - damage);
+    this.bossHitFlash = 1.0;
+    this.incrementCombo();
+    this.addScore(12 * damage);
+
+    this.spawnParticles(hitX, 1.1, hitZ, 6, 0xff6b57, 0.9, 0.85);
+    this.spawnShockwave(hitX, 0.35, hitZ, 0.35, 1.65, 0xf59e0b, 0.22);
+    this.audio.playBossHit();
+
+    const hpRatio = this.bossHp / this.bossMaxHp;
+    if (this.bossPhase === 1 && hpRatio <= 0.5 && this.bossHp > 0) {
+      this.bossPhase = 2;
+      this.cameraShake = Math.min(0.65, this.cameraShake + 0.35);
+      this.spawnShockwave(this.bossX, 0.25, this.bossZ, 1.0, 9.5, 0xf43f5e, 0.55);
+      this.spawnParticles(this.bossX, 1.4, this.bossZ, 24, 0xf43f5e, 1.35, 1.15);
+      this.audio.playBossEntrance();
+      this.lastUpgradeLabel = 'Boss Enraged · Rapid Barrage';
+      this.upgradeBannerTimer = 3.5;
+    }
+
+    if (hpRatio <= this.bossNextMilestone && this.bossHp > 0) {
+      this.spawnGuaranteedPickup(this.bossX, this.bossZ + 1.5);
+      this.bossNextMilestone -= 0.25;
+    }
+
+    if (this.bossHp <= 0) {
+      this.bossState = 'defeated';
+      this.bossDefeatTimer = 0.85;
+      this.bossExplosionStep = 0;
+      this.activeEnemyBulletCount = 0;
+      this.enemyBulletMesh.count = 0;
+      this.addScore(500);
+      this.cameraShake = 1.0;
+      this.spawnShockwave(this.bossX, 0.3, this.bossZ, 1.2, 12.5, 0xf43f5e, 0.65);
+      this.spawnShockwave(this.bossX, 0.3, this.bossZ, 0.8, 9.0, 0xfacc15, 0.52);
+      this.spawnParticles(this.bossX, 1.4, this.bossZ, 48, 0xff5a36, 1.65, 1.35);
+      this.spawnParticles(this.bossX, 1.4, this.bossZ, 28, 0x39d353, 1.45, 1.2);
+      this.audio.playBossDefeat();
+    }
+
     this.emitHud();
   }
 
@@ -1023,28 +1514,21 @@ export class GameEngine {
     this.enemyDirty[e.index] = 1;
 
     if (e.colorLevel === 0) {
-      const multiplier = this.doubleScoreLeft > 0 ? 2 : 1;
-      this.score += e.maxHp * multiplier;
-      if (this.score > this.bestScore) {
-        this.bestScore = this.score;
-        try {
-          localStorage.setItem(BEST_SCORE_STORAGE_KEY, String(this.bestScore));
-        } catch {
-          // Ignore storage quota issues
-        }
-      }
+      this.incrementCombo();
+      this.addScore(e.maxHp);
       this.remainingCommits -= 1;
       this.lastClearedDate = e.date;
       e.isDiving = false;
       e.diveState = 'none';
+      e.diveTimer = 0;
       this.cameraShake = Math.min(0.45, this.cameraShake + 0.14);
+      this.spawnShockwave(e.x, 0.2, e.z, 0.35, 2.45, prevHex, 0.34);
       this.spawnParticles(e.x, e.y + 0.6, e.z, 12, prevHex, 1.1, 1.1);
       this.maybeSpawnPickup(e.x, e.z, e.initialLevel);
       this.audio.playDestroy();
 
-      if (this.remainingCommits <= 0) {
-        this.phase = 'victory';
-        this.audio.playVictory();
+      if (this.remainingCommits <= 0 && this.bossState === 'none') {
+        this.startBossFight();
       }
       return true;
     }
@@ -1083,6 +1567,14 @@ export class GameEngine {
         }
       }
 
+      if (this.comboTimer > 0) {
+        this.comboTimer = Math.max(0, this.comboTimer - dt);
+        if (this.comboTimer === 0 && this.comboCount > 0) {
+          this.comboCount = 0;
+          timersChanged = true;
+        }
+      }
+
       this.hudTickAccum += dt;
       if (
         (this.rapidLeft > 0 || this.multiShotLeft > 0 || this.doubleScoreLeft > 0) &&
@@ -1108,6 +1600,16 @@ export class GameEngine {
       this.playerX = THREE.MathUtils.clamp(this.playerX, -ARENA_HALF_WIDTH, ARENA_HALF_WIDTH);
       this.playerVx = dt > 0 ? (this.playerX - prevX) / dt : 0;
 
+      // Wingtip light trails during fast strafing
+      if (Math.abs(this.playerVx) > 7.5) {
+        this.wingTrailAccum += dt;
+        if (this.wingTrailAccum >= 0.045) {
+          this.wingTrailAccum = 0;
+          this.spawnTrail(this.playerX - 1.82, 0.76, PLAYER_Z + 1.0, 0, 0.65, 0.85, 0x38bdf8, 0.16);
+          this.spawnTrail(this.playerX + 1.82, 0.76, PLAYER_Z + 1.0, 0, 0.65, 0.85, 0x38bdf8, 0.16);
+        }
+      }
+
       // 2. Shooting
       const wantsFire = this.autoFire || Boolean(this.keys[' ']);
       let baseCooldown = SHOT_COOLDOWN_MS;
@@ -1115,12 +1617,12 @@ export class GameEngine {
       else if (this.fireMode === 'spread') baseCooldown = 320;
       const effectiveCooldown = this.rapidLeft > 0 ? baseCooldown * 0.5 : baseCooldown;
 
-      if (wantsFire && now - this.lastShotTime >= effectiveCooldown) {
+      if (wantsFire && now - this.lastShotTime >= effectiveCooldown && this.bossState !== 'defeated') {
         this.fireVolley();
         this.lastShotTime = now;
       }
 
-      // 3. Move Active Bullets (swap-remove on exit)
+      // 3. Move Active Player Bullets + Luminous Trails
       for (let i = this.activeBulletCount - 1; i >= 0; i--) {
         const b = this.bullets[i];
         b.prevX = b.x;
@@ -1134,15 +1636,24 @@ export class GameEngine {
           b.x = b.baseX;
         }
 
-        if (b.pierceLeft > 1 || b.waveAmp > 0) {
-          b.trailAccum += dt;
-          if (b.trailAccum >= 0.055) {
-            b.trailAccum = 0;
-            this.spawnParticles(b.x, b.y, b.z + 0.3, 1, b.colorHex, 0.2, 0.45);
-          }
+        b.trailAccum += dt;
+        const trailRate = b.pierceLeft > 1 ? 0.024 : 0.036;
+        if (b.trailAccum >= trailRate) {
+          b.trailAccum = 0;
+          const yaw = Math.atan2(-(b.x - b.prevX), -(b.z - b.prevZ));
+          this.spawnTrail(
+            b.x,
+            b.y,
+            b.z + 0.45,
+            yaw,
+            b.scaleX * 0.85,
+            b.pierceLeft > 1 ? 2.1 : 1.15,
+            b.colorHex,
+            b.pierceLeft > 1 ? 0.2 : 0.14
+          );
         }
 
-        if (b.z < -20 || Math.abs(b.x) > ARENA_HALF_WIDTH + 6) {
+        if (b.z < -22 || Math.abs(b.x) > ARENA_HALF_WIDTH + 6) {
           this.removeBulletAt(i);
         }
       }
@@ -1166,9 +1677,9 @@ export class GameEngine {
         }
       }
 
-      // 5. Trigger Kamikaze Divers every 1500ms
+      // 5. Trigger Kamikaze Divers with Red Warning Telegraph (while wave enemies remain)
       let hudDirty = timersChanged;
-      if (now - this.lastDiveTime >= DIVE_INTERVAL_MS) {
+      if (this.bossState === 'none' && now - this.lastDiveTime >= DIVE_INTERVAL_MS) {
         const candidates: EnemyState[] = [];
         for (let i = 0; i < this.enemies.length; i++) {
           const e = this.enemies[i];
@@ -1183,20 +1694,14 @@ export class GameEngine {
             const pickIdx = Math.floor(Math.random() * candidates.length);
             const diver = candidates[pickIdx];
             diver.isDiving = true;
-            diver.diveState = 'down';
+            diver.diveState = 'telegraph';
+            diver.diveTimer = DIVE_TELEGRAPH_SEC;
             diver.targetX = this.playerX;
             diver.targetZ = PLAYER_Z;
-
-            const dx = diver.targetX - diver.x;
-            const dz = diver.targetZ - diver.z;
-            const dist = Math.hypot(dx, dz) || 1;
-            diver.vx = (dx / dist) * diver.diveSpeed;
-            diver.vz = (dz / dist) * diver.diveSpeed;
             this.enemyDirty[diver.index] = 1;
-
             candidates.splice(pickIdx, 1);
           }
-          this.audio.playDive();
+          this.audio.playDiveWarning();
           hudDirty = true;
         }
         this.lastDiveTime = now;
@@ -1215,9 +1720,25 @@ export class GameEngine {
 
         hasActiveDivers = true;
         this.enemyDirty[i] = 1;
-        e.spinAngle += dt * 4.5;
 
-        if (e.diveState === 'down') {
+        if (e.diveState === 'telegraph') {
+          e.diveTimer -= dt;
+          const chargeRatio = 1 - Math.max(0, e.diveTimer) / DIVE_TELEGRAPH_SEC;
+          e.y = 0.04 + chargeRatio * 0.65;
+          e.spinAngle += dt * 7.0;
+
+          if (e.diveTimer <= 0) {
+            e.diveState = 'down';
+            const dx = e.targetX - e.x;
+            const dz = e.targetZ - e.z;
+            const dist = Math.hypot(dx, dz) || 1;
+            e.vx = (dx / dist) * e.diveSpeed;
+            e.vz = (dz / dist) * e.diveSpeed;
+            this.spawnShockwave(e.x, 0.35, e.z, 0.3, 1.85, 0xff2a4b, 0.28);
+            this.audio.playDive();
+          }
+        } else if (e.diveState === 'down') {
+          e.spinAngle += dt * 5.2;
           e.x += e.vx * dt;
           e.z += e.vz * dt;
           const progress = THREE.MathUtils.clamp(
@@ -1227,12 +1748,20 @@ export class GameEngine {
           );
           e.y = 0.04 + Math.sin(progress * Math.PI) * 1.4 + 0.35;
 
+          if (Math.random() < 0.45) {
+            const yaw = Math.atan2(-e.vx, -e.vz);
+            this.spawnTrail(e.x, e.y + 0.4, e.z - 0.35, yaw, 1.1, 1.35, 0xff4d6d, 0.18);
+          }
+
           if (Math.abs(e.x - this.playerX) < 1.85 && Math.abs(e.z - PLAYER_Z) < 1.25) {
             if (this.hasShield || this.shieldInvulnLeft > 0) {
               if (this.hasShield) {
                 this.hasShield = false;
                 this.shieldInvulnLeft = 0.85;
+                this.comboCount = 0;
+                this.comboTimer = 0;
                 this.audio.playShieldBreak();
+                this.spawnShockwave(this.playerX, 0.4, PLAYER_Z, 0.6, 4.4, 0x38bdf8, 0.42);
                 this.spawnParticles(this.playerX, 0.9, PLAYER_Z, 20, 0x38bdf8, 1.3, 1.05);
               }
               e.colorLevel = 1;
@@ -1253,6 +1782,7 @@ export class GameEngine {
             e.vz = (dz / dist) * (e.diveSpeed * 1.15);
           }
         } else if (e.diveState === 'up') {
+          e.spinAngle += dt * 4.5;
           e.x += e.vx * dt;
           e.z += e.vz * dt;
           const dx = e.originX - e.x;
@@ -1266,6 +1796,7 @@ export class GameEngine {
             e.y = 0.04;
             e.isDiving = false;
             e.diveState = 'none';
+            e.diveTimer = 0;
             e.spinAngle = 0;
             this.enemyDirty[i] = 1;
             hudDirty = true;
@@ -1273,21 +1804,189 @@ export class GameEngine {
         }
       }
 
-      // 7. Continuous Swept Segment-vs-AABB Bullet Collision with Fast Bounds Early-Out
+      // 6B. Boss Encounter Logic (Entering -> Continuous Barrage -> Defeated)
+      if (this.bossState === 'entering') {
+        this.bossZ = THREE.MathUtils.damp(this.bossZ, -10.5, 3.6, dt);
+        this.bossRig.group.position.set(this.bossX, 0, this.bossZ);
+        if (Math.abs(this.bossZ - -10.5) < 0.25) {
+          this.bossZ = -10.5;
+          this.bossState = 'active';
+          this.spawnShockwave(this.bossX, 0.25, this.bossZ, 1.2, 10.5, 0xef4444, 0.55);
+          this.cameraShake = 0.4;
+          hudDirty = true;
+        }
+      } else if (this.bossState === 'active') {
+        const strafeFreq = this.bossPhase === 2 ? 1.35 : 0.88;
+        const desiredBossX =
+          Math.sin(elapsed * strafeFreq) * 14.5 + THREE.MathUtils.clamp(this.playerX * 0.28, -5, 5);
+        this.bossX = THREE.MathUtils.damp(
+          this.bossX,
+          THREE.MathUtils.clamp(desiredBossX, -ARENA_HALF_WIDTH + 4.2, ARENA_HALF_WIDTH - 4.2),
+          4.2,
+          dt
+        );
+        this.bossRig.group.position.set(this.bossX, 0, this.bossZ);
+
+        // Periodic supply drops so player has shield/weapon refills during Boss fight
+        this.bossSupplyTimer -= dt;
+        if (this.bossSupplyTimer <= 0) {
+          this.bossSupplyTimer = 8.0;
+          this.spawnGuaranteedPickup(this.bossX, this.bossZ + 1.5);
+        }
+
+        // Boss continuous shooting patterns toward player
+        const projSpeed = this.bossPhase === 2 ? 22.5 : 18.0;
+        if (this.bossBurstLeft > 0) {
+          this.bossBurstTimer -= dt;
+          if (this.bossBurstTimer <= 0) {
+            this.bossBurstTimer = 0.16;
+            this.bossBurstLeft -= 1;
+            const dx = this.bossBurstAimX - this.bossX;
+            const dz = PLAYER_Z - (this.bossZ + 1.6);
+            const dist = Math.hypot(dx, dz) || 1;
+            this.allocEnemyBullet(
+              this.bossX,
+              this.bossZ + 1.6,
+              (dx / dist) * (projSpeed + 2.5),
+              (dz / dist) * (projSpeed + 2.5),
+              0xf43f5e,
+              0.36
+            );
+            this.audio.playBossShoot();
+          }
+        }
+
+        this.bossFireTimer -= dt;
+        if (this.bossFireTimer <= 0) {
+          this.bossFireTimer = this.bossPhase === 2 ? 0.72 : 0.98;
+          const pattern = this.bossPatternIndex % 3;
+          this.bossPatternIndex += 1;
+
+          if (pattern === 0) {
+            // Aimed twin bolts from left & right turrets
+            this.fireBossAimedShot(this.bossX - 2.35, this.bossZ + 1.65, projSpeed, 0xff3b5c);
+            this.fireBossAimedShot(this.bossX + 2.35, this.bossZ + 1.65, projSpeed, 0xff3b5c);
+            this.audio.playBossShoot();
+          } else if (pattern === 1) {
+            // Aimed fan volley (3-way Phase 1, 5-way Phase 2)
+            const baseAngle = Math.atan2(this.playerX - this.bossX, PLAYER_Z - (this.bossZ + 1.5));
+            const offsets = this.bossPhase === 2 ? [-0.36, -0.18, 0, 0.18, 0.36] : [-0.22, 0, 0.22];
+            for (const off of offsets) {
+              const ang = baseAngle + off;
+              this.allocEnemyBullet(
+                this.bossX,
+                this.bossZ + 1.5,
+                Math.sin(ang) * projSpeed,
+                Math.cos(ang) * projSpeed,
+                0xf59e0b
+              );
+            }
+            this.audio.playBossShoot();
+          } else {
+            // Rapid 3-shot aimed stream toward player
+            this.bossBurstLeft = this.bossPhase === 2 ? 4 : 3;
+            this.bossBurstTimer = 0;
+            this.bossBurstAimX = this.playerX;
+          }
+        }
+      } else if (this.bossState === 'defeated') {
+        this.bossDefeatTimer -= dt;
+        this.bossExplosionStep += dt;
+        if (this.bossExplosionStep >= 0.16) {
+          this.bossExplosionStep = 0;
+          const rx = this.bossX + (Math.random() - 0.5) * 5.2;
+          const rz = this.bossZ + (Math.random() - 0.5) * 2.6;
+          this.spawnShockwave(rx, 0.35, rz, 0.4, 3.8, 0xf59e0b, 0.35);
+          this.spawnParticles(rx, 1.1, rz, 14, 0xff4d6d, 1.3, 1.15);
+        }
+        if (this.bossDefeatTimer <= 0) {
+          this.bossRig.group.visible = false;
+          this.bossState = 'none';
+          this.phase = 'victory';
+          this.audio.playVictory();
+          hudDirty = true;
+        }
+      }
+
+      if (this.bossHitFlash > 0) {
+        this.bossHitFlash = Math.max(0, this.bossHitFlash - dt * 8);
+      }
+
+      // 6C. Update Boss Projectiles + Swept Player Hit Check
+      for (let i = this.activeEnemyBulletCount - 1; i >= 0; i--) {
+        const eb = this.enemyBullets[i];
+        eb.prevX = eb.x;
+        eb.prevZ = eb.z;
+        eb.x += eb.vx * dt;
+        eb.z += eb.vz * dt;
+
+        eb.trailAccum += dt;
+        if (eb.trailAccum >= 0.032) {
+          eb.trailAccum = 0;
+          const yaw = Math.atan2(-eb.vx, -eb.vz);
+          this.spawnTrail(eb.x, eb.y, eb.z - 0.35, yaw, 0.9, 1.35, eb.colorHex, 0.17);
+        }
+
+        if (segmentIntersectsAABB(eb.prevX, eb.prevZ, eb.x, eb.z, this.playerX, PLAYER_Z, 1.55, 1.05)) {
+          this.removeEnemyBulletAt(i);
+          if (this.hasShield || this.shieldInvulnLeft > 0) {
+            if (this.hasShield) {
+              this.hasShield = false;
+              this.shieldInvulnLeft = 0.9;
+              this.comboCount = 0;
+              this.comboTimer = 0;
+              this.audio.playShieldBreak();
+              this.spawnShockwave(this.playerX, 0.4, PLAYER_Z, 0.6, 4.4, 0x38bdf8, 0.42);
+              this.spawnParticles(this.playerX, 0.9, PLAYER_Z, 20, 0x38bdf8, 1.3, 1.05);
+              hudDirty = true;
+            }
+          } else {
+            this.triggerGameOver();
+            break;
+          }
+          continue;
+        }
+
+        if (eb.z > PLAYER_Z + 8 || Math.abs(eb.x) > ARENA_HALF_WIDTH + 8) {
+          this.removeEnemyBulletAt(i);
+        }
+      }
+
+      // 7. Continuous Swept Segment-vs-AABB Bullet Collision (Enemies + Boss)
       for (let bi = this.activeBulletCount - 1; bi >= 0; bi--) {
         const b = this.bullets[bi];
         const minBZ = b.z < b.prevZ ? b.z : b.prevZ;
         const maxBZ = b.z > b.prevZ ? b.z : b.prevZ;
-
-        // O(1) early-out when no divers are out and bullet is below the grid
-        if (!hasActiveDivers && minBZ > -9.0) {
-          continue;
-        }
-
         const minBX = b.x < b.prevX ? b.x : b.prevX;
         const maxBX = b.x > b.prevX ? b.x : b.prevX;
         const padW = (b.scaleX - 1) * 0.14;
         const padZ = (b.scaleZ - 1) * 0.18;
+
+        // Check Boss Hitbox first if Boss is active
+        if (this.bossState === 'active') {
+          const bossHalfW = 3.55 + padW;
+          const bossHalfZ = 2.05 + padZ;
+          if (
+            this.bossZ >= minBZ - bossHalfZ &&
+            this.bossZ <= maxBZ + bossHalfZ &&
+            this.bossX >= minBX - bossHalfW &&
+            this.bossX <= maxBX + bossHalfW &&
+            !b.hitSet.has(-1) &&
+            segmentIntersectsAABB(b.prevX, b.prevZ, b.x, b.z, this.bossX, this.bossZ, bossHalfW, bossHalfZ)
+          ) {
+            b.hitSet.add(-1);
+            const dmg = b.pierceLeft > 1 ? 2 : 1;
+            b.pierceLeft = 0;
+            this.damageBoss(dmg, b.x, b.z);
+            this.removeBulletAt(bi);
+            continue;
+          }
+        }
+
+        // O(1) early-out when no divers are out and bullet is below the grid
+        if (this.remainingCommits <= 0 || (!hasActiveDivers && minBZ > -9.0)) {
+          continue;
+        }
 
         for (let ei = 0; ei < this.enemies.length; ei++) {
           const e = this.enemies[ei];
@@ -1366,7 +2065,7 @@ export class GameEngine {
     muzzleMat.opacity = this.muzzleFlash * 0.75;
     this.playerRig.muzzleGlow.scale.setScalar(0.6 + this.muzzleFlash * 0.7);
 
-    // 9. Update Active Particles (swap-remove on expiry)
+    // 9. Update Active Particles, Shockwave Rings & Luminous Trails
     for (let i = this.activeParticleCount - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.life -= dt;
@@ -1384,6 +2083,27 @@ export class GameEngine {
       }
       p.rx += p.vrx * dt;
       p.ry += p.vry * dt;
+    }
+
+    for (let i = this.activeShockwaveCount - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.life -= dt;
+      if (sw.life <= 0) {
+        this.removeShockwaveAt(i);
+      }
+    }
+
+    for (let i = this.activeTrailCount - 1; i >= 0; i--) {
+      const tr = this.trails[i];
+      tr.life -= dt;
+      if (tr.life <= 0) {
+        this.removeTrailAt(i);
+      }
+    }
+
+    if (this.bossRig.group.visible) {
+      const aimAngle = Math.atan2(this.playerX - this.bossX, PLAYER_Z - this.bossZ);
+      this.bossRig.updateVisuals(elapsed, this.bossPhase, this.bossHitFlash, aimAngle);
     }
 
     // 10. Smooth Camera Damping + Tighter Player Tracking + Screen Shake
@@ -1436,8 +2156,12 @@ export class GameEngine {
     // 11. Sync InstancedMeshes (dirty-only for enemies, .count-compacted for pools)
     this.syncEnemyInstances(elapsed);
     this.syncBulletInstances();
+    this.syncEnemyBulletInstances();
     this.syncPickupInstances();
     this.syncParticleInstances();
+    this.syncShockwaveInstances();
+    this.syncTrailInstances();
+    this.syncTelegraphInstances(elapsed);
   }
 
   private triggerGameOver(): void {
@@ -1568,6 +2292,126 @@ export class GameEngine {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+  }
+
+  private syncEnemyBulletInstances(): void {
+    const count = this.activeEnemyBulletCount;
+    this.enemyBulletMesh.count = count;
+    if (count === 0) return;
+
+    for (let i = 0; i < count; i++) {
+      const eb = this.enemyBullets[i];
+      _dummy.position.set(eb.x, eb.y, eb.z);
+      const yaw = Math.atan2(-eb.vx, -eb.vz);
+      _dummy.rotation.set(0, yaw, 0);
+      _dummy.scale.setScalar(1.0);
+      _dummy.updateMatrix();
+      this.enemyBulletMesh.setMatrixAt(i, _dummy.matrix);
+      this.enemyBulletMesh.setColorAt(i, _color.setHex(eb.colorHex).multiplyScalar(1.35));
+    }
+    this.enemyBulletMesh.instanceMatrix.needsUpdate = true;
+    if (this.enemyBulletMesh.instanceColor) this.enemyBulletMesh.instanceColor.needsUpdate = true;
+  }
+
+  private syncShockwaveInstances(): void {
+    const count = this.activeShockwaveCount;
+    this.shockwaveMesh.count = count;
+    if (count === 0) return;
+
+    for (let i = 0; i < count; i++) {
+      const sw = this.shockwaves[i];
+      const progress = 1 - sw.life / sw.maxLife;
+      const eased = 1 - (1 - progress) * (1 - progress);
+      const radius = THREE.MathUtils.lerp(sw.startRadius, sw.endRadius, eased);
+      const fade = Math.pow(1 - progress, 1.7);
+
+      _dummy.position.set(sw.x, sw.y, sw.z);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(radius, 1, radius);
+      _dummy.updateMatrix();
+      this.shockwaveMesh.setMatrixAt(i, _dummy.matrix);
+      this.shockwaveMesh.setColorAt(i, _color.setRGB(sw.r * fade, sw.g * fade, sw.b * fade));
+    }
+    this.shockwaveMesh.instanceMatrix.needsUpdate = true;
+    if (this.shockwaveMesh.instanceColor) this.shockwaveMesh.instanceColor.needsUpdate = true;
+  }
+
+  private syncTrailInstances(): void {
+    const count = this.activeTrailCount;
+    this.trailMesh.count = count;
+    if (count === 0) return;
+
+    for (let i = 0; i < count; i++) {
+      const tr = this.trails[i];
+      const alpha = Math.max(0, tr.life / tr.maxLife);
+      const fade = alpha * alpha;
+
+      _dummy.position.set(tr.x, tr.y, tr.z);
+      _dummy.rotation.set(0, tr.yaw, 0);
+      _dummy.scale.set(tr.width * (0.4 + 0.6 * alpha), 1, tr.length * alpha);
+      _dummy.updateMatrix();
+      this.trailMesh.setMatrixAt(i, _dummy.matrix);
+      this.trailMesh.setColorAt(i, _color.setRGB(tr.r * fade, tr.g * fade, tr.b * fade));
+    }
+    this.trailMesh.instanceMatrix.needsUpdate = true;
+    if (this.trailMesh.instanceColor) this.trailMesh.instanceColor.needsUpdate = true;
+  }
+
+  private syncTelegraphInstances(elapsed: number): void {
+    let beamCount = 0;
+    for (let i = 0; i < this.enemies.length && beamCount < MAX_TELEGRAPHS; i++) {
+      const e = this.enemies[i];
+      if (
+        e.colorLevel <= 0 ||
+        !e.isDiving ||
+        (e.diveState !== 'telegraph' && e.diveState !== 'down')
+      ) {
+        continue;
+      }
+
+      const dx = e.targetX - e.x;
+      const dz = e.targetZ - e.z;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.4) continue;
+
+      const isTelegraph = e.diveState === 'telegraph';
+      const pulse = isTelegraph ? 0.65 + 0.35 * Math.sin(elapsed * 28) : 0.45;
+      const yaw = Math.atan2(dx, dz);
+
+      _dummy.position.set((e.x + e.targetX) * 0.5, 0.14, (e.z + e.targetZ) * 0.5);
+      _dummy.rotation.set(0, yaw, 0);
+      _dummy.scale.set(isTelegraph ? 1.15 : 0.65, 1, len);
+      _dummy.updateMatrix();
+      this.telegraphBeamMesh.setMatrixAt(beamCount, _dummy.matrix);
+      this.telegraphBeamMesh.setColorAt(
+        beamCount,
+        _color.setRGB(1.0 * pulse, 0.16 * pulse, 0.24 * pulse)
+      );
+
+      const ringScale = isTelegraph ? 0.9 + Math.sin(elapsed * 20) * 0.18 : 0.7;
+      _dummy.position.set(e.targetX, 0.1, e.targetZ);
+      _dummy.rotation.set(0, elapsed * 3.5, 0);
+      _dummy.scale.setScalar(ringScale);
+      _dummy.updateMatrix();
+      this.telegraphTargetMesh.setMatrixAt(beamCount, _dummy.matrix);
+      this.telegraphTargetMesh.setColorAt(
+        beamCount,
+        _color.setRGB(1.0 * pulse, 0.18 * pulse, 0.28 * pulse)
+      );
+
+      beamCount += 1;
+    }
+
+    this.telegraphBeamMesh.count = beamCount;
+    this.telegraphTargetMesh.count = beamCount;
+    if (beamCount > 0) {
+      this.telegraphBeamMesh.instanceMatrix.needsUpdate = true;
+      if (this.telegraphBeamMesh.instanceColor) this.telegraphBeamMesh.instanceColor.needsUpdate = true;
+      this.telegraphTargetMesh.instanceMatrix.needsUpdate = true;
+      if (this.telegraphTargetMesh.instanceColor) {
+        this.telegraphTargetMesh.instanceColor.needsUpdate = true;
+      }
+    }
   }
 
   private afterDraw(cb: () => void): void {
@@ -1718,6 +2562,7 @@ export class GameEngine {
     canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
 
     this.playerRig.dispose();
+    this.bossRig.dispose();
     if (this.enemyBodyMesh) {
       this.enemyBodyMesh.geometry.dispose();
       (this.enemyBodyMesh.material as THREE.Material).dispose();
